@@ -3,3 +3,6 @@
 ~$*
 data/
 reports/Patient_Level_Scores*
+local_notes/
+__pycache__/
+*.pyc

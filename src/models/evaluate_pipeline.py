@@ -1,152 +1,135 @@
+import argparse
 import os
-import pandas as pd
+from collections import Counter
+
 import numpy as np
-
-from sklearn.model_selection import RepeatedStratifiedKFold
-from sklearn.linear_model import LogisticRegressionCV
-from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import StandardScaler
+import pandas as pd
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import RepeatedStratifiedKFold
 
-INPUT_CSV = "data/processed/Matrice_Complete_IMA_Clean.csv"
-OUTPUT_CSV = "reports/Pipeline_Evaluation_Summary.csv"
-N_SPLITS = 5
-N_REPEATS = 20
-N_BOOTSTRAP = 1000
-RANDOM_STATE = 42
+from common import (RANDOM_STATE, TARGET_COL, load_dataset, make_lasso, prepare_fold,
+                    run_suffix, to_class_weight, top_n_nonzero)
 
-df = pd.read_csv(INPUT_CSV)
-target_col = 'Necrose'
-df[target_col] = pd.to_numeric(df[target_col], errors='coerce')
-df = df[df[target_col].notna()].copy()
-df[target_col] = df[target_col].astype(int)
+parser = argparse.ArgumentParser(description="Honest evaluation: variable selection is redone inside every CV fold.")
+parser.add_argument("-n_var", type=int, default=4, help="Number of top Lasso-ranked variables in the score")
+parser.add_argument("-class_weight", choices=["balanced", "none"], default="none")
+parser.add_argument("-no_ct2", action="store_true", help="Exclude every CT2-derived variable (sensitivity analysis)")
+parser.add_argument("-var_type", choices=["all", "binary", "continuous"], default="all",
+                    help="Restrict the candidate pool to binary or to continuous variables")
+parser.add_argument("-exclude_days", type=int, default=None,
+                    help="Exclude patients operated within this many days of symptom onset (scenario: score used later)")
+parser.add_argument("-min_count", type=int, default=None,
+                    help="Binary variables need at least this many patients in each category")
+parser.add_argument("-max_missing", type=float, default=None,
+                    help="Maximum fraction of missing values allowed (default 0.90)")
+parser.add_argument("-no_ct_signs", action="store_true",
+                    help="Exclude direct CT signs of necrosis (pneumatosis, portomesenteric gas, wall enhancement) in every CT block")
+args = parser.parse_args()
 
-# --- Same exclusion logic as train_lasso.py (keep in sync) ---
-other_targets = ['Necrose_peritonitis', 'Necrose_purs']
-post_treatment_leakage = [
-    'Resection', 'N_resection', 'J_resection', 'Date_resection', 'dates_resection',
-    'Realim_J5', 'DouleurJ5_persist_ou_aggrav', 'DouleurJ5_aggrav', "sorti_d'hospit", 'DCD',
-    "durée d'hospit J",  # consequence of outcome, not a predictor
-]
-explicit_ignore = ['Patient_ID', 'Unnamed: 165', target_col] + other_targets + post_treatment_leakage
-raw_date_cols = [c for c in df.columns if ('date' in c.lower()) and not c.startswith('Delta_')]
-comment_cols = [c for c in df.columns if 'comment' in c.lower() or 'info' in c.lower()
-                or c in ['HOS_SERVICE_L1', 'SGC_def']]
-all_ignore_cols = set(explicit_ignore + raw_date_cols + comment_cols)
-features = [c for c in df.columns if c not in all_ignore_cols]
+CLASS_WEIGHT = to_class_weight(args.class_weight)
+SUFFIX = run_suffix(args.class_weight, args.no_ct2, args.n_var, args.var_type, args.exclude_days,
+                    args.min_count, args.max_missing, args.no_ct_signs)
+N_SPLITS, N_REPEATS, N_BOOTSTRAP = 5, 20, 1000
+SCHEMES = ["binary_points", "logistic_probability"]
 
-for c in features:
-    df[c] = pd.to_numeric(df[c], errors='coerce')
-
+df, features = load_dataset(no_ct2=args.no_ct2, var_type=args.var_type, exclude_days=args.exclude_days,
+                            min_count=args.min_count, max_missing=args.max_missing,
+                            no_ct_signs=args.no_ct_signs)
 X_full = df[features].values
-y_full = df[target_col].values
+y_full = df[TARGET_COL].values
 
 
-def binary_points_score(X_fold, selected_idx, X_eval):
-    """Current scheme: 1 point per selected feature with value > 0."""
-    return (X_eval[:, selected_idx] > 0).sum(axis=1)
-
-TOP_N_VAR = 5  # keep in sync with the n_var you intend to deploy
-
-def select_and_score(X_train, y_train, X_test, scoring='binary_points', top_n=TOP_N_VAR):
-    # Fit preprocessing on TRAIN only
-    imputer = SimpleImputer(strategy='median')
-    X_train_imp = imputer.fit_transform(X_train)
-    X_test_imp = imputer.transform(X_test)
-
-    # Drop zero-variance columns within this fold's training data
-    variances = X_train_imp.var(axis=0)
-    keep_mask = variances > 0
-    X_train_imp = X_train_imp[:, keep_mask]
-    X_test_imp = X_test_imp[:, keep_mask]
-
-    scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train_imp)
-    X_test_scaled = scaler.transform(X_test_imp)
-
-    model = LogisticRegressionCV(
-        solver='liblinear', cv=5, penalty='l1', scoring='neg_log_loss',
-        class_weight='balanced', random_state=RANDOM_STATE, max_iter=2000
-    )
-    model.fit(X_train_scaled, y_train)
-    coefs = model.coef_[0]
-    nonzero_idx = np.where(coefs != 0)[0]
-
-    if len(nonzero_idx) == 0:
-        return np.zeros(X_test.shape[0]), 0
-
-    # Restrict to the top-N by |coefficient|, matching generate_patient_scores.py
-    ranked = nonzero_idx[np.argsort(-np.abs(coefs[nonzero_idx]))]
-    selected_idx = ranked[:top_n]
-
-    if len(selected_idx) == 0:
-        # Fallback: no variable survived shrinkage in this fold
-        return np.zeros(X_test.shape[0]), 0
-
-    if scoring == 'binary_points':
-        test_score = binary_points_score(X_train_imp, selected_idx, X_test_imp)
-    elif scoring == 'logistic_probability':
-        test_score = model.predict_proba(X_test_scaled)[:, 1]
-    else:
-        raise ValueError(f"Unknown scoring scheme: {scoring}")
-
-    return test_score, len(selected_idx)
+def fold_scores(X_train, y_train, X_test):
+    """Select variables on the training fold only, then score the held-out patients."""
+    X_train_imp, X_test_imp, X_train_sc, X_test_sc, kept = prepare_fold(X_train, X_test)
+    lasso = make_lasso(CLASS_WEIGHT).fit(X_train_sc, y_train)
+    selected = top_n_nonzero(lasso.coef_[0], args.n_var)
+    if len(selected) == 0:  # no variable survived: counted and reported
+        return {s: np.zeros(len(X_test)) for s in SCHEMES}, []
+    # Small model on the top-N variables (what an online calculator would use); mild L2 for stability
+    small = LogisticRegression(C=1.0, class_weight=CLASS_WEIGHT, max_iter=2000, random_state=RANDOM_STATE)
+    small.fit(X_train_sc[:, selected], y_train)
+    scores = {
+        "binary_points": (X_test_imp[:, selected] > 0).sum(axis=1),  # only meaningful for binary variables
+        "logistic_probability": small.predict_proba(X_test_sc[:, selected])[:, 1],
+    }
+    return scores, kept[selected].tolist()
 
 
-def run_evaluation(scoring='binary_points'):
+def threshold_table(y, oof, thresholds):
+    """Sensitivity / specificity / NPV / PPV at each threshold, averaged over the CV repeats."""
+    rows = []
+    for t in thresholds:
+        sens, spec, npv, ppv = [], [], [], []
+        for r in range(oof.shape[0]):
+            pred = oof[r] >= t
+            tp, fn = np.sum(pred & (y == 1)), np.sum(~pred & (y == 1))
+            tn, fp = np.sum(~pred & (y == 0)), np.sum(pred & (y == 0))
+            sens.append(tp / (tp + fn))
+            spec.append(tn / (tn + fp))
+            npv.append(tn / (tn + fn) if (tn + fn) else np.nan)
+            ppv.append(tp / (tp + fp) if (tp + fp) else np.nan)
+        rows.append({"threshold": t, "sensitivity": np.mean(sens), "specificity": np.mean(spec),
+                     "NPV": np.nanmean(npv), "PPV": np.nanmean(ppv)})
+    return pd.DataFrame(rows).round(3)
+
+
+def main():
+    os.makedirs("reports", exist_ok=True)
     rskf = RepeatedStratifiedKFold(n_splits=N_SPLITS, n_repeats=N_REPEATS, random_state=RANDOM_STATE)
-
-    oof_scores = np.full((N_REPEATS, len(y_full)), np.nan)
-    n_selected_per_fold = []
+    oof = {s: np.full((N_REPEATS, len(y_full)), np.nan) for s in SCHEMES}
+    selection_counts = Counter()
+    n_selected = []
 
     for i, (train_idx, test_idx) in enumerate(rskf.split(X_full, y_full)):
-        repeat_idx = i // N_SPLITS
-        X_train, X_test = X_full[train_idx], X_full[test_idx]
-        y_train = y_full[train_idx]
+        repeat = i // N_SPLITS
+        scores, selected = fold_scores(X_full[train_idx], y_full[train_idx], X_full[test_idx])
+        for s in SCHEMES:
+            oof[s][repeat, test_idx] = scores[s]
+        selection_counts.update(selected)
+        n_selected.append(len(selected))
 
-        test_score, n_sel = select_and_score(X_train, y_train, X_test, scoring=scoring)
-        oof_scores[repeat_idx, test_idx] = test_score
-        n_selected_per_fold.append(n_sel)
-
-    # AUC per repeat (each repeat gives one full out-of-fold prediction set)
-    auc_per_repeat = []
-    for r in range(N_REPEATS):
-        preds = oof_scores[r]
-        auc_per_repeat.append(roc_auc_score(y_full, preds))
-
-    auc_mean = np.mean(auc_per_repeat)
-
-    # Bootstrap CI: resample repeats (coherent with how auc_mean was computed)
     rng = np.random.default_rng(RANDOM_STATE)
-    boot_aucs = rng.choice(auc_per_repeat, size=(N_BOOTSTRAP, len(auc_per_repeat)), replace=True).mean(axis=1)
-    ci_low, ci_high = np.percentile(boot_aucs, [2.5, 97.5])
+    rows = []
+    for s in SCHEMES:
+        aucs = [roc_auc_score(y_full, oof[s][r]) for r in range(N_REPEATS)]
+        boot = rng.choice(aucs, size=(N_BOOTSTRAP, N_REPEATS), replace=True).mean(axis=1)
+        low, high = np.percentile(boot, [2.5, 97.5])
+        rows.append({
+            "scoring_scheme": s, "top_n_var": args.n_var, "class_weight": args.class_weight,
+            "no_ct2": args.no_ct2, "var_type": args.var_type, "exclude_days": args.exclude_days, "min_count": args.min_count, "max_missing": args.max_missing, "no_ct_signs": args.no_ct_signs, "auc_mean": round(np.mean(aucs), 3),
+            "auc_ci95_low": round(low, 3), "auc_ci95_high": round(high, 3),
+            "folds_with_no_variable": int(sum(n == 0 for n in n_selected)),
+        })
+        thresholds = list(range(1, args.n_var + 1)) if s == "binary_points" else np.arange(0.05, 0.95, 0.05).round(2)
+        threshold_table(y_full, oof[s], thresholds).to_csv(f"reports/Threshold_Table_{SUFFIX}_{s}.csv", index=False)
 
-    return {
-        'scoring_scheme': scoring,
-        'auc_mean_across_repeats': round(auc_mean, 3),
-        'auc_ci95_low': round(ci_low, 3),
-        'auc_ci95_high': round(ci_high, 3),
-        'median_n_vars_selected': int(np.median(n_selected_per_fold)),
-        'min_n_vars_selected': int(np.min(n_selected_per_fold)),
-        'max_n_vars_selected': int(np.max(n_selected_per_fold)),
-    }
+    results = pd.DataFrame(rows)
+    results.to_csv(f"reports/Pipeline_Evaluation_Summary_{SUFFIX}.csv", index=False)
+
+    n_folds = N_SPLITS * N_REPEATS
+    freq = pd.DataFrame({
+        "Feature": [features[i] for i in selection_counts],
+        "Selected_in_folds": list(selection_counts.values()),
+    })
+    freq["Pct_of_folds"] = (freq["Selected_in_folds"] / n_folds * 100).round(1)
+    freq["Is_binary"] = [df[f].nunique() <= 2 for f in freq["Feature"]]
+    freq = freq.sort_values("Pct_of_folds", ascending=False)
+    freq.to_csv(f"reports/Variable_Selection_Frequency_{SUFFIX}.csv", index=False)
+
+    print("\n==================================================")
+    print(f" HONEST EVALUATION ({N_SPLITS}-fold x {N_REPEATS} repeats) | {SUFFIX}")
+    print("==================================================\n")
+    print(results.to_string(index=False))
+    print("\n--- Most frequently selected variables ---")
+    print(freq.head(15).to_string(index=False))
+    print("\n[NOTE] The CI reflects variability across repeated partitions of the same patients, "
+          "not sampling uncertainty of a new cohort: treat it as optimistic.")
+    print("[NOTE] 'binary_points' is only meaningful if the selected variables are binary (see Is_binary).")
+    if args.var_type == "continuous":
+        print("[NOTE] var_type=continuous: ignore 'binary_points' (it counts values > 0 and is meaningless here).")
 
 
 if __name__ == "__main__":
-    os.makedirs(os.path.dirname(OUTPUT_CSV), exist_ok=True)
-    results = []
-    for scheme in ['binary_points', 'logistic_probability']:
-        print(f"Running evaluation for scoring scheme: {scheme}...")
-        results.append(run_evaluation(scheme))
-
-    results_df = pd.DataFrame(results)
-    results_df.to_csv(OUTPUT_CSV, index=False)
-
-    print("\n==================================================")
-    print(" HONEST PIPELINE EVALUATION (Repeated Stratified K-Fold)")
-    print(f" {N_SPLITS}-fold, {N_REPEATS} repeats, {N_BOOTSTRAP} bootstrap resamples")
-    print("==================================================\n")
-    print(results_df.to_string(index=False))
-    print(f"\n[SUCCESS] Results saved to '{OUTPUT_CSV}'")
-    print("\n[NOTE] 'median_n_vars_selected' shows how stable Lasso's variable count is "
-          "across folds — wide min/max range signals instability given the small N.")
+    main()
